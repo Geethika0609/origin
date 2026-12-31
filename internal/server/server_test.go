@@ -3,14 +3,17 @@ package server
 import (
 	"bytes"
 	"encoding/json"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
+	"github.com/Geethika0609/origin/internal/logging"
 	"github.com/Geethika0609/origin/internal/stats"
 )
 
@@ -308,5 +311,105 @@ func TestStatsEndpoint(t *testing.T) {
 	}
 	if snap.ByBitrate["2000"] != 0 || snap.ByBitrate["4000"] != 0 {
 		t.Fatalf("unexpected 2000/4000 counts: %+v", snap.ByBitrate)
+	}
+}
+
+func TestConcurrentRequests(t *testing.T) {
+	dir, chunkData := setupTestMedia(t)
+	br500Dir := filepath.Join(dir, "v001", "500")
+	if err := os.MkdirAll(br500Dir, 0o755); err != nil {
+		t.Fatalf("mkdir 500: %v", err)
+	}
+	smallChunk := bytes.Repeat([]byte("C"), 256)
+	if err := os.WriteFile(filepath.Join(br500Dir, "chunk_0.m4s"), smallChunk, 0o644); err != nil {
+		t.Fatalf("write 500 chunk: %v", err)
+	}
+
+	logger := slog.New(slog.NewJSONHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	srv, err := New(dir, logger)
+	if err != nil {
+		t.Fatalf("server.New() error: %v", err)
+	}
+	handler := logging.RequestLogger(logger, srv)
+
+	const workers = 20
+	const iters = 10
+
+	var wg sync.WaitGroup
+
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < iters; j++ {
+				// 1000 kbps chunk
+				rec1 := httptest.NewRecorder()
+				handler.ServeHTTP(rec1, httptest.NewRequest(http.MethodGet, "/videos/v001/1000/chunk_0.m4s", nil))
+				if rec1.Code != http.StatusOK || rec1.Body.Len() != len(chunkData) {
+					t.Errorf("1000 chunk: status=%d len=%d", rec1.Code, rec1.Body.Len())
+				}
+
+				// 500 kbps chunk
+				rec2 := httptest.NewRecorder()
+				handler.ServeHTTP(rec2, httptest.NewRequest(http.MethodGet, "/videos/v001/500/chunk_0.m4s", nil))
+				if rec2.Code != http.StatusOK || rec2.Body.Len() != len(smallChunk) {
+					t.Errorf("500 chunk: status=%d len=%d", rec2.Code, rec2.Body.Len())
+				}
+
+				// Concurrent /health and /stats reads
+				recH := httptest.NewRecorder()
+				handler.ServeHTTP(recH, httptest.NewRequest(http.MethodGet, "/health", nil))
+				if recH.Code != http.StatusOK {
+					t.Errorf("/health status=%d", recH.Code)
+				}
+
+				recS := httptest.NewRecorder()
+				handler.ServeHTTP(recS, httptest.NewRequest(http.MethodGet, "/stats", nil))
+				if recS.Code != http.StatusOK {
+					t.Errorf("/stats status=%d", recS.Code)
+				}
+
+				// Concurrent 404 and 400 (must not affect stats)
+				rec404 := httptest.NewRecorder()
+				handler.ServeHTTP(rec404, httptest.NewRequest(http.MethodGet, "/videos/v001/1000/chunk_99.m4s", nil))
+				if rec404.Code != http.StatusNotFound {
+					t.Errorf("404 status=%d", rec404.Code)
+				}
+
+				rec400 := httptest.NewRecorder()
+				handler.ServeHTTP(rec400, httptest.NewRequest(http.MethodGet, "/videos/v001/777/chunk_0.m4s", nil))
+				if rec400.Code != http.StatusBadRequest {
+					t.Errorf("400 status=%d", rec400.Code)
+				}
+			}
+		}()
+	}
+
+	wg.Wait()
+
+	statsRec := httptest.NewRecorder()
+	handler.ServeHTTP(statsRec, httptest.NewRequest(http.MethodGet, "/stats", nil))
+
+	var snap stats.Snapshot
+	if err := json.Unmarshal(statsRec.Body.Bytes(), &snap); err != nil {
+		t.Fatalf("invalid /stats JSON: %v", err)
+	}
+
+	wantMediaReqs := int64(workers * iters * 2)
+	want1000 := int64(workers * iters * len(chunkData))
+	want500 := int64(workers * iters * len(smallChunk))
+	wantTotal := want1000 + want500
+
+	if snap.Requests != wantMediaReqs {
+		t.Fatalf("requests = %d, want %d", snap.Requests, wantMediaReqs)
+	}
+	if snap.BytesServed != wantTotal {
+		t.Fatalf("bytes_served = %d, want %d", snap.BytesServed, wantTotal)
+	}
+	if snap.ByBitrate["1000"] != want1000 {
+		t.Fatalf("by_bitrate[1000] = %d, want %d", snap.ByBitrate["1000"], want1000)
+	}
+	if snap.ByBitrate["500"] != want500 {
+		t.Fatalf("by_bitrate[500] = %d, want %d", snap.ByBitrate["500"], want500)
 	}
 }
