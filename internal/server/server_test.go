@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/Geethika0609/origin/internal/stats"
 )
 
 func setupTestMedia(t *testing.T) (string, []byte) {
@@ -224,5 +226,87 @@ func TestCountVideos(t *testing.T) {
 
 	if _, err := CountVideos(filepath.Join(dir, "does-not-exist")); err == nil {
 		t.Fatalf("expected error for missing directory")
+	}
+}
+
+func TestHealth(t *testing.T) {
+	dir, _ := setupTestMedia(t)
+	srv, _ := newTestServer(t, dir)
+
+	req := httptest.NewRequest(http.MethodGet, "/health", nil)
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /health status = %d, want 200", rec.Code)
+	}
+	if got := rec.Header().Get("Content-Type"); got != "application/json" {
+		t.Fatalf("Content-Type = %q, want application/json", got)
+	}
+
+	var body map[string]string
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("invalid JSON %q: %v", rec.Body.String(), err)
+	}
+	if body["status"] != "ok" || body["service"] != "origin" {
+		t.Fatalf("unexpected /health payload: %v", body)
+	}
+}
+
+func TestStatsEndpoint(t *testing.T) {
+	dir, chunkData := setupTestMedia(t)
+	br500Dir := filepath.Join(dir, "v001", "500")
+	if err := os.MkdirAll(br500Dir, 0o755); err != nil {
+		t.Fatalf("mkdir 500: %v", err)
+	}
+	smallChunk := bytes.Repeat([]byte("B"), 256)
+	if err := os.WriteFile(filepath.Join(br500Dir, "chunk_0.m4s"), smallChunk, 0o644); err != nil {
+		t.Fatalf("write 500 chunk: %v", err)
+	}
+
+	srv, _ := newTestServer(t, dir)
+
+	// 1. Full GET at 1000 kbps (1024 bytes)
+	srv.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/videos/v001/1000/chunk_0.m4s", nil))
+	// 2. Range GET at 1000 kbps (100 bytes)
+	rangeReq := httptest.NewRequest(http.MethodGet, "/videos/v001/1000/chunk_0.m4s", nil)
+	rangeReq.Header.Set("Range", "bytes=0-99")
+	srv.ServeHTTP(httptest.NewRecorder(), rangeReq)
+	// 3. Full GET at 500 kbps (256 bytes)
+	srv.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/videos/v001/500/chunk_0.m4s", nil))
+	// These must NOT be counted in /stats:
+	srv.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/health", nil))
+	srv.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/videos/v001/1000/chunk_99.m4s", nil))
+	srv.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/videos/v001/777/chunk_0.m4s", nil))
+
+	statsRec := httptest.NewRecorder()
+	srv.ServeHTTP(statsRec, httptest.NewRequest(http.MethodGet, "/stats", nil))
+	if statsRec.Code != http.StatusOK {
+		t.Fatalf("GET /stats status = %d, want 200", statsRec.Code)
+	}
+
+	var snap stats.Snapshot
+	if err := json.Unmarshal(statsRec.Body.Bytes(), &snap); err != nil {
+		t.Fatalf("invalid /stats JSON %q: %v", statsRec.Body.String(), err)
+	}
+
+	want1000 := int64(len(chunkData) + 100)
+	want500 := int64(len(smallChunk))
+	wantTotal := want1000 + want500
+
+	if snap.Requests != 3 {
+		t.Fatalf("requests = %d, want 3", snap.Requests)
+	}
+	if snap.BytesServed != wantTotal {
+		t.Fatalf("bytes_served = %d, want %d", snap.BytesServed, wantTotal)
+	}
+	if snap.ByBitrate["1000"] != want1000 {
+		t.Fatalf("by_bitrate[1000] = %d, want %d", snap.ByBitrate["1000"], want1000)
+	}
+	if snap.ByBitrate["500"] != want500 {
+		t.Fatalf("by_bitrate[500] = %d, want %d", snap.ByBitrate["500"], want500)
+	}
+	if snap.ByBitrate["2000"] != 0 || snap.ByBitrate["4000"] != 0 {
+		t.Fatalf("unexpected 2000/4000 counts: %+v", snap.ByBitrate)
 	}
 }

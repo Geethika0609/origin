@@ -8,6 +8,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/Geethika0609/origin/internal/stats"
 )
 
 // Server serves the origin HTTP API and media catalog from disk.
@@ -15,6 +17,36 @@ type Server struct {
 	mediaDir    string
 	absMediaDir string
 	logger      *slog.Logger
+	stats       *stats.Tracker
+}
+
+type countingResponseWriter struct {
+	http.ResponseWriter
+	status      int
+	bytes       int64
+	wroteHeader bool
+}
+
+func (cw *countingResponseWriter) WriteHeader(code int) {
+	if cw.wroteHeader {
+		return
+	}
+	cw.status = code
+	cw.wroteHeader = true
+	cw.ResponseWriter.WriteHeader(code)
+}
+
+func (cw *countingResponseWriter) Write(p []byte) (int, error) {
+	if !cw.wroteHeader {
+		cw.WriteHeader(http.StatusOK)
+	}
+	n, err := cw.ResponseWriter.Write(p)
+	cw.bytes += int64(n)
+	return n, err
+}
+
+func (cw *countingResponseWriter) Unwrap() http.ResponseWriter {
+	return cw.ResponseWriter
 }
 
 // New creates a Server rooted at mediaDir. mediaDir must exist and be a directory.
@@ -35,6 +67,7 @@ func New(mediaDir string, logger *slog.Logger) (*Server, error) {
 		mediaDir:    mediaDir,
 		absMediaDir: absDir,
 		logger:      logger,
+		stats:       stats.New(AllowedBitrates),
 	}, nil
 }
 
@@ -46,12 +79,43 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if r.URL.Path == "/health" {
+		s.handleHealth(w, r)
+		return
+	}
+
+	if r.URL.Path == "/stats" {
+		s.handleStats(w, r)
+		return
+	}
+
 	if strings.HasPrefix(r.URL.Path, "/videos/") {
 		s.handleMedia(w, r)
 		return
 	}
 
 	s.writeError(w, r, http.StatusNotFound, "not found")
+}
+
+func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.Header().Set("Allow", "GET, HEAD")
+		s.writeError(w, r, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{
+		"status":  "ok",
+		"service": "origin",
+	})
+}
+
+func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.Header().Set("Allow", "GET, HEAD")
+		s.writeError(w, r, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	writeJSON(w, http.StatusOK, s.stats.Snapshot())
 }
 
 func (s *Server) handleMedia(w http.ResponseWriter, r *http.Request) {
@@ -114,7 +178,14 @@ func (s *Server) handleMedia(w http.ResponseWriter, r *http.Request) {
 	}
 
 	w.Header().Set("Content-Type", contentType)
-	http.ServeContent(w, r, info.Name(), info.ModTime(), file)
+	cw := &countingResponseWriter{
+		ResponseWriter: w,
+		status:         http.StatusOK,
+	}
+	http.ServeContent(cw, r, info.Name(), info.ModTime(), file)
+	if cw.status == http.StatusOK || cw.status == http.StatusPartialContent {
+		s.stats.Record(bitrate, cw.bytes)
+	}
 }
 
 func (s *Server) writeError(w http.ResponseWriter, r *http.Request, status int, reason string) {
