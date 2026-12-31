@@ -46,12 +46,29 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if r.URL.Path == "/health" {
+		s.handleHealth(w, r)
+		return
+	}
+
 	if strings.HasPrefix(r.URL.Path, "/videos/") {
 		s.handleMedia(w, r)
 		return
 	}
 
 	s.writeError(w, r, http.StatusNotFound, "not found")
+}
+
+func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.Header().Set("Allow", "GET, HEAD")
+		s.writeError(w, r, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{
+		"status":  "ok",
+		"service": "origin",
+	})
 }
 
 func (s *Server) handleMedia(w http.ResponseWriter, r *http.Request) {

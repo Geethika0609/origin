@@ -226,3 +226,27 @@ func TestCountVideos(t *testing.T) {
 		t.Fatalf("expected error for missing directory")
 	}
 }
+
+func TestHealth(t *testing.T) {
+	dir, _ := setupTestMedia(t)
+	srv, _ := newTestServer(t, dir)
+
+	req := httptest.NewRequest(http.MethodGet, "/health", nil)
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /health status = %d, want 200", rec.Code)
+	}
+	if got := rec.Header().Get("Content-Type"); got != "application/json" {
+		t.Fatalf("Content-Type = %q, want application/json", got)
+	}
+
+	var body map[string]string
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("invalid JSON %q: %v", rec.Body.String(), err)
+	}
+	if body["status"] != "ok" || body["service"] != "origin" {
+		t.Fatalf("unexpected /health payload: %v", body)
+	}
+}
